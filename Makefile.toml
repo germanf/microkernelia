@@ -1,6 +1,18 @@
 [env]
 CARGO_MAKE_EXTEND_WORKSPACE_MAKEFILE = true
 
+[tasks.dist-clean]
+description = "Clean build artifacts, ISO images, and generated folders"
+category = "Cleanup"
+script = [
+    "cargo clean",
+    "rm -rf image/iso_root",
+    "rm -f image/microkernelia.iso",
+    "rm -f target/kernel.elf",
+    "rm -rf image/iso_root/boot/limine",
+    "rm -rf image/iso_root/limine"
+]
+
 [tasks.build-kernel]
 description = "Compila solo crates no_std para x86_64-unknown-none"
 command = "cargo"
@@ -13,7 +25,7 @@ args = ["build", "-p", "xtask", "-p", "mcp-cli", "--release"]
 
 [tasks.build-all]
 description = "Compila kernel y herramientas (no_std y std)"
-dependencies = ["build-kernel", "build-tools"]
+dependencies = ["clean", "build-kernel", "build-tools"]
 
 [tasks.image]
 description = "Genera imagen de microVM (requiere xtask)"
@@ -23,6 +35,7 @@ args = ["run", "-p", "xtask", "--", "image"]
 
 [tasks.qemu]
 description = "Lanza QEMU con el kernel"
+dependencies = ["image-iso"]
 command = "cargo"
 args = ["run", "-p", "xtask", "--", "qemu"]
 
@@ -54,12 +67,37 @@ description = "Genera imagen ISO booteable con Limine"
 dependencies = ["link-elf"]
 script = [
     "echo \"Workspace root: $CARGO_MAKE_WORKSPACE_WORKING_DIRECTORY\"",
-    "mkdir -p image",
-    "cp ${CARGO_MAKE_WORKSPACE_WORKING_DIRECTORY}/target/kernel.elf ${CARGO_MAKE_WORKSPACE_WORKING_DIRECTORY}/image/kernel.elf",
-    "cp ${CARGO_MAKE_WORKSPACE_WORKING_DIRECTORY}/limine/limine-bios.sys ${CARGO_MAKE_WORKSPACE_WORKING_DIRECTORY}/image/",
-    "cp ${CARGO_MAKE_WORKSPACE_WORKING_DIRECTORY}/limine/limine-bios-cd.bin ${CARGO_MAKE_WORKSPACE_WORKING_DIRECTORY}/image/",
-    "cp ${CARGO_MAKE_WORKSPACE_WORKING_DIRECTORY}/limine/limine-uefi-cd.bin ${CARGO_MAKE_WORKSPACE_WORKING_DIRECTORY}/image/",
-    "cp ${CARGO_MAKE_WORKSPACE_WORKING_DIRECTORY}/limine/limine-uefi.sys ${CARGO_MAKE_WORKSPACE_WORKING_DIRECTORY}/image/",
-    "${CARGO_MAKE_WORKSPACE_WORKING_DIRECTORY}/limine/limine-deploy ${CARGO_MAKE_WORKSPACE_WORKING_DIRECTORY}/image/kernel.elf",
-    "${CARGO_MAKE_WORKSPACE_WORKING_DIRECTORY}/limine/limine-deploy ${CARGO_MAKE_WORKSPACE_WORKING_DIRECTORY}/image/"
+    "mkdir -p ${CARGO_MAKE_WORKSPACE_WORKING_DIRECTORY}/image/iso_root",
+    "mkdir -p ${CARGO_MAKE_WORKSPACE_WORKING_DIRECTORY}/image/iso_root/boot",
+    "mkdir -p ${CARGO_MAKE_WORKSPACE_WORKING_DIRECTORY}/image/iso_root/boot/limine",
+    "mkdir -p ${CARGO_MAKE_WORKSPACE_WORKING_DIRECTORY}/image/iso_root/limine",
+    "test -x ${CARGO_MAKE_WORKSPACE_WORKING_DIRECTORY}/limine/bin/limine || (cd ${CARGO_MAKE_WORKSPACE_WORKING_DIRECTORY}/limine && ./bootstrap && ./configure --enable-bios=yes --enable-bios-cd=yes --enable-bios-pxe=no)",
+    "test -f ${CARGO_MAKE_WORKSPACE_WORKING_DIRECTORY}/limine/bin/limine-bios.sys || (cd ${CARGO_MAKE_WORKSPACE_WORKING_DIRECTORY}/limine && make -j$(nproc) limine-bios)",
+    "test -f ${CARGO_MAKE_WORKSPACE_WORKING_DIRECTORY}/limine/bin/limine-bios-cd.bin || (cd ${CARGO_MAKE_WORKSPACE_WORKING_DIRECTORY}/limine && make -j$(nproc) limine-bios)",
+    "cp ${CARGO_MAKE_WORKSPACE_WORKING_DIRECTORY}/target/kernel.elf ${CARGO_MAKE_WORKSPACE_WORKING_DIRECTORY}/image/iso_root/kernel.elf",
+    "cp ${CARGO_MAKE_WORKSPACE_WORKING_DIRECTORY}/target/kernel.elf ${CARGO_MAKE_WORKSPACE_WORKING_DIRECTORY}/image/iso_root/KERNEL.ELF",
+    "cp ${CARGO_MAKE_WORKSPACE_WORKING_DIRECTORY}/target/kernel.elf ${CARGO_MAKE_WORKSPACE_WORKING_DIRECTORY}/image/iso_root/boot/kernel.elf",
+    "cp ${CARGO_MAKE_WORKSPACE_WORKING_DIRECTORY}/target/kernel.elf ${CARGO_MAKE_WORKSPACE_WORKING_DIRECTORY}/image/iso_root/boot/KERNEL.ELF",
+    "cp ${CARGO_MAKE_WORKSPACE_WORKING_DIRECTORY}/image/limine.cfg ${CARGO_MAKE_WORKSPACE_WORKING_DIRECTORY}/image/iso_root/limine.cfg",
+    "cp ${CARGO_MAKE_WORKSPACE_WORKING_DIRECTORY}/image/limine.cfg ${CARGO_MAKE_WORKSPACE_WORKING_DIRECTORY}/image/iso_root/LIMINE.CFG",
+    "cp ${CARGO_MAKE_WORKSPACE_WORKING_DIRECTORY}/image/limine.cfg ${CARGO_MAKE_WORKSPACE_WORKING_DIRECTORY}/image/iso_root/boot/limine.cfg",
+    "cp ${CARGO_MAKE_WORKSPACE_WORKING_DIRECTORY}/image/limine.cfg ${CARGO_MAKE_WORKSPACE_WORKING_DIRECTORY}/image/iso_root/boot/LIMINE.CFG",
+    "sed -i 's/\r$//' ${CARGO_MAKE_WORKSPACE_WORKING_DIRECTORY}/image/iso_root/limine.cfg",
+    "sed -i 's/\r$//' ${CARGO_MAKE_WORKSPACE_WORKING_DIRECTORY}/image/iso_root/LIMINE.CFG",
+    "sed -i 's/\r$//' ${CARGO_MAKE_WORKSPACE_WORKING_DIRECTORY}/image/iso_root/boot/limine.cfg",
+    "sed -i 's/\r$//' ${CARGO_MAKE_WORKSPACE_WORKING_DIRECTORY}/image/iso_root/boot/LIMINE.CFG",
+
+    "cp ${CARGO_MAKE_WORKSPACE_WORKING_DIRECTORY}/image/limine.conf ${CARGO_MAKE_WORKSPACE_WORKING_DIRECTORY}/image/iso_root/limine.conf",
+    "cp ${CARGO_MAKE_WORKSPACE_WORKING_DIRECTORY}/image/limine.conf ${CARGO_MAKE_WORKSPACE_WORKING_DIRECTORY}/image/iso_root/boot/limine.conf",
+    "cp ${CARGO_MAKE_WORKSPACE_WORKING_DIRECTORY}/image/limine.conf ${CARGO_MAKE_WORKSPACE_WORKING_DIRECTORY}/image/iso_root/limine/limine.conf",
+    "cp ${CARGO_MAKE_WORKSPACE_WORKING_DIRECTORY}/image/limine.conf ${CARGO_MAKE_WORKSPACE_WORKING_DIRECTORY}/image/iso_root/boot/limine/limine.conf",
+    "sed -i 's/\r$//' ${CARGO_MAKE_WORKSPACE_WORKING_DIRECTORY}/image/iso_root/limine.conf",
+    "sed -i 's/\r$//' ${CARGO_MAKE_WORKSPACE_WORKING_DIRECTORY}/image/iso_root/boot/limine.conf",
+    "sed -i 's/\r$//' ${CARGO_MAKE_WORKSPACE_WORKING_DIRECTORY}/image/iso_root/limine/limine.conf",
+    "sed -i 's/\r$//' ${CARGO_MAKE_WORKSPACE_WORKING_DIRECTORY}/image/iso_root/boot/limine/limine.conf",
+    "cp ${CARGO_MAKE_WORKSPACE_WORKING_DIRECTORY}/limine/bin/limine-bios.sys ${CARGO_MAKE_WORKSPACE_WORKING_DIRECTORY}/image/iso_root/",
+    "cp ${CARGO_MAKE_WORKSPACE_WORKING_DIRECTORY}/limine/bin/limine-bios.sys ${CARGO_MAKE_WORKSPACE_WORKING_DIRECTORY}/image/iso_root/boot/",
+    "cp ${CARGO_MAKE_WORKSPACE_WORKING_DIRECTORY}/limine/bin/limine-bios-cd.bin ${CARGO_MAKE_WORKSPACE_WORKING_DIRECTORY}/image/iso_root/",
+    "xorriso -as mkisofs -iso-level 3 -R -J -b limine-bios-cd.bin -no-emul-boot -boot-load-size 48 -boot-info-table -o ${CARGO_MAKE_WORKSPACE_WORKING_DIRECTORY}/image/microkernelia.iso ${CARGO_MAKE_WORKSPACE_WORKING_DIRECTORY}/image/iso_root",
+    "${CARGO_MAKE_WORKSPACE_WORKING_DIRECTORY}/limine/bin/limine bios-install ${CARGO_MAKE_WORKSPACE_WORKING_DIRECTORY}/image/microkernelia.iso"
 ]

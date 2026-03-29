@@ -1,12 +1,12 @@
 [build]
 # No global rustflags; host binaries should use defaults.
- 
+
 # Scope kernel linker flags only to the bare-metal target to avoid
 # breaking host binaries (xtask, mcp-cli).
- [target.x86_64-unknown-none]
- rustflags = [
-     "-C", "link-arg=-Tkernel/linker.ld",
-     "-C", "panic=abort",
-     "-C", "codegen-units=1",
-     "-C", "target-cpu=native"
- ]
+[target.x86_64-unknown-none]
+rustflags = [
+    "-C", "link-arg=-Tkernel/linker.ld",
+    "-C", "panic=abort",
+    "-C", "codegen-units=1",
+    "-C", "target-cpu=native"
+]

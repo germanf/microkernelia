@@ -4,10 +4,10 @@
 /target/
 **/*.rs.bk
 Cargo.lock
-!Cargo.lock # <- quita este "!" si quieres ignorar el lockfile (no recomendado en binarios)
+!Cargo.lock # Remove this "!" if you want to ignore the lockfile (not recommended for binaries)
 
 # =======================================
-# Archivos temporales y logs
+# Temporary files and logs
 # =======================================
 *.log
 *.tmp
@@ -24,7 +24,7 @@ Cargo.lock
 *.code-workspace
 
 # =======================================
-# Archivos del sistema
+# System files
 # =======================================
 .DS_Store
 Thumbs.db
@@ -43,8 +43,11 @@ desktop.ini
 *.dmp
 *.core
 
+# ISO build output (auto-generated)
+/image/iso_root/
+
 # =======================================
-# Configuración local opcional
+# Optional local configuration
 # =======================================
 .cargo/config.toml
 rustup-init.exe
