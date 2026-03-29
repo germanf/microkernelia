@@ -13,9 +13,13 @@ mcp_vsock_transport = { path = "../mcp_vsock_transport" }
 logging = { path = "../logging" }
 mcp_core = { path = "../mcp_core" }
 linked_list_allocator = "0.10"
+x86_64 = { version = "0.14", default-features = false, features = ["instructions"] }
 
 [features]
 default = []
 global-allocator = ["mcp_core/global-allocator"]
 virtio-log = []
 kernel = ["drivers_virtio/kernel"]
+force-panic = []
+idle-hlt = []
+own-mmu = []

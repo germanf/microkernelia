@@ -10,7 +10,9 @@ SECTIONS {
   __text_start = .;
   .text : {
     *(.text .text.*)
-  } :text
+    KEEP(*(.limine_requests_start_marker))
+    KEEP(*(.limine_requests))
+    KEEP(*(.limine_requests_end_marker))
   __text_end = .;
   .rodata : {
     *(.rodata .rodata.*)

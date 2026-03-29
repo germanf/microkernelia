@@ -8,11 +8,79 @@ extern crate drivers_virtio;
 extern crate ai_runtime;
 extern crate mcp_vsock_transport;
 extern crate mcp_core;
+extern crate x86_64;
 
-#[macro_use]
 extern crate logging;
 
 mod tests;
+mod limine;
+
+mod early_debug {
+    use x86_64::instructions::port::Port;
+
+    #[inline(always)]
+    pub fn e9_byte(b: u8) {
+        unsafe {
+            core::arch::asm!(
+                "out dx, al",
+                in("dx") 0xE9u16,
+                in("al") b,
+                options(nomem, nostack, preserves_flags)
+            );
+        }
+    }
+
+    #[inline(always)]
+    pub fn com1_byte(b: u8) {
+        unsafe {
+            let mut port: Port<u8> = Port::new(0x3F8);
+            port.write(b);
+        }
+    }
+
+    #[inline(always)]
+    pub fn com1_str(s: &str) {
+        for b in s.as_bytes() {
+            com1_byte(*b);
+        }
+    }
+}
+
+// Serial logging (mínimo, sin dependencias externas)
+// Keep this macro defined before first use (in `_start`).
+#[macro_export]
+macro_rules! serial_println {
+    ($($arg:tt)*) => {{
+        use core::fmt::Write;
+
+        struct BufWriter<'a> {
+            buf: &'a mut [u8],
+            pos: usize,
+        }
+
+        impl<'a> Write for BufWriter<'a> {
+            fn write_str(&mut self, s: &str) -> core::fmt::Result {
+                let bytes = s.as_bytes();
+                let end = core::cmp::min(self.pos + bytes.len(), self.buf.len());
+                let len = end - self.pos;
+                self.buf[self.pos..end].copy_from_slice(&bytes[..len]);
+                self.pos += len;
+                Ok(())
+            }
+        }
+
+        let mut buf = [0u8; 512];
+        let mut w = BufWriter { buf: &mut buf, pos: 0 };
+        let _ = core::write!(&mut w, $($arg)*);
+        let _ = w.write_str("\n");
+        let pos = w.pos;
+        drop(w);
+
+        let msg = core::str::from_utf8(&buf[..pos]).unwrap_or("<log>\n");
+        logging::log_write(msg);
+        $crate::serial::_print(format_args!("{}", msg));
+    }};
+}
 
 // Tamaño del heap: 1 MiB
 const HEAP_SIZE: usize = 1024 * 1024;
@@ -23,6 +91,14 @@ static ALLOCATOR: LockedHeap = LockedHeap::empty();
 
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
+	// Earliest-possible breadcrumbs (no allocator, no logger).
+	early_debug::e9_byte(b'K');
+	early_debug::com1_str("K");
+
+    // Optional: prove panic visibility and early output.
+    #[cfg(feature = "force-panic")]
+    panic!("forced panic");
+
     // Símbolos exportados por el linker para las secciones
     extern "C" {
         static __text_start: u8;
@@ -34,30 +110,41 @@ pub extern "C" fn _start() -> ! {
         static __stack_start: u8;
         static __stack_end: u8;
     }
-    // Inicializa MMU y protecciones
-    mmu_init();
+    // Under Limine, the bootloader already set up paging and provides an HHDM.
+    // Our home-grown page table code assumes identity mappings, so we skip it.
+    if !limine::is_limine_boot() {
+        mmu_init();
+        unsafe {
+            mmu_protect_sections(
+                &__text_start as *const _ as usize,
+                &__text_end as *const _ as usize,
+                &__data_start as *const _ as usize,
+                &__data_end as *const _ as usize,
+                &__bss_start as *const _ as usize,
+                &__bss_end as *const _ as usize,
+                &__stack_start as *const _ as usize,
+                &__stack_end as *const _ as usize,
+            );
+            // Inserta guard page al final del stack principal
+            mmu_insert_guard_page(&__stack_end as *const _ as usize - PAGE_SIZE);
+            // Inicializa canario de stack principal
+            init_stack_canary(&__stack_start as *const _ as *mut u64);
+        }
+    }
     unsafe {
-        mmu_protect_sections(
-            &__text_start as *const _ as usize,
-            &__text_end as *const _ as usize,
-            &__data_start as *const _ as usize,
-            &__data_end as *const _ as usize,
-            &__bss_start as *const _ as usize,
-            &__bss_end as *const _ as usize,
-            &__stack_start as *const _ as usize,
-            &__stack_end as *const _ as usize,
-        );
-        // Inserta guard page al final del stack principal
-        mmu_insert_guard_page(&__stack_end as *const _ as usize - PAGE_SIZE);
-        // Inicializa canario de stack principal
-        init_stack_canary(&__stack_start as *const _ as *mut u64);
-        // Inicializa el heap global
+        // Inicializa el heap global (requerido por alloc_aligned)
         ALLOCATOR.lock().init(HEAP_SPACE.as_mut_ptr(), HEAP_SIZE);
     }
+	// Breadcrumb: got past heap init.
+	early_debug::e9_byte(b'H');
+	early_debug::com1_str("H");
     // Ejecuta pruebas automáticas de stack
     // tests::test_stack_canary();
     // tests::test_guard_page(); // Descomentar para probar page fault (detendrá el kernel)
     serial_println!("\n[unikernel-ai] Kernel booting...");
+	// Breadcrumb: first println executed.
+	early_debug::e9_byte(b'S');
+	early_debug::com1_str("S");
     drivers_virtio::vsock::init();
     drivers_virtio::fs::init();
     mcp_vsock_transport::vsock_transport::init();
@@ -67,20 +154,17 @@ pub extern "C" fn _start() -> ! {
 
 #[panic_handler]
 fn panic(_info: &PanicInfo) -> ! {
+    // Make panics visible even if higher-level logging is broken.
+    early_debug::e9_byte(b'P');
+    early_debug::com1_str("PANIC");
+    // If serial_println! works, this gives more context.
     serial_println!("[PANIC] Kernel panic!");
-    loop {}
+    loop {
+        unsafe { core::arch::asm!("hlt", options(nomem, nostack, preserves_flags)); }
+    }
 }
 
 // Serial logging (mínimo, sin dependencias externas)
-#[macro_export]
-macro_rules! serial_println {
-    ($($arg:tt)*) => {{
-        let msg = alloc::format!(concat!($($arg)*, "\n"));
-        logging::log_write(&msg);
-        $crate::serial::_print(format_args!("{}", msg));
-    }};
-}
-
 pub mod serial {
     use core::fmt::{self, Write};
     const PORT: u16 = 0x3F8;
@@ -140,49 +224,44 @@ pub fn free_frame(addr: usize) {
 /// Asigna memoria alineada de tamaño `size` y alineación `align` usando frames del kernel.
 #[no_mangle]
 pub extern "Rust" fn alloc_aligned(size: usize, align: usize) -> *mut u8 {
-    // Solo soporta alineaciones potencias de 2 y múltiplos de FRAME_SIZE.
-    // Busca suficientes frames contiguos para satisfacer la petición.
-    let frames_needed = (size + FRAME_SIZE - 1) / FRAME_SIZE;
-    let mut start = None;
-    unsafe {
-        let mut count = 0;
-        for i in 0..MAX_FRAMES {
-            if FRAME_BITMAP[i] == 0 {
-                if start.is_none() { start = Some(i); }
-                count += 1;
-                if count == frames_needed {
-                    let base = start.unwrap();
-                    for j in base..(base + frames_needed) { FRAME_BITMAP[j] = 1; }
-                    let addr = base * FRAME_SIZE;
-                    // Ajustar alineación si es necesario
-                    let aligned_addr = (addr + align - 1) & !(align - 1);
-                    return aligned_addr as *mut u8;
-                }
-            } else {
-                start = None;
-                count = 0;
-            }
-        }
+    // Return a valid *virtual* pointer. Under Limine, returning raw physical
+    // addresses would crash unless HHDM-adjusted.
+    use alloc::alloc::{alloc, Layout};
+    match Layout::from_size_align(size, align) {
+        Ok(layout) => unsafe { alloc(layout) },
+        Err(_) => core::ptr::null_mut(),
     }
-    core::ptr::null_mut()
 }
 
-// MMU x86_64: soporte de producción para mapeo físico→virtual (4KiB y 2MiB)
+// MMU x86_64: mapeo físico→virtual.
+// NOTE: The old "own MMU" implementation reserved ~1 GiB of static page tables
+// (512*512*4096) in .bss, which Limine refuses/ooms when loading the ELF.
+// Keep it behind a feature and rely on Limine's HHDM by default.
 const PAGE_SIZE: usize = 4096;
+
+#[cfg(feature = "own-mmu")]
 const PAGE_ENTRIES: usize = 512;
 
+#[cfg(feature = "own-mmu")]
 #[repr(align(4096))]
 #[derive(Clone, Copy)]
 pub struct PageTable([u64; PAGE_ENTRIES]);
 
+#[cfg(feature = "own-mmu")]
 static mut PML4: PageTable = PageTable([0; PAGE_ENTRIES]);
+
+#[cfg(feature = "own-mmu")]
 static mut PDPT: [PageTable; PAGE_ENTRIES] = [PageTable([0; PAGE_ENTRIES]); PAGE_ENTRIES];
+
+#[cfg(feature = "own-mmu")]
 static mut PD: [PageTable; PAGE_ENTRIES * PAGE_ENTRIES] = [PageTable([0; PAGE_ENTRIES]); PAGE_ENTRIES * PAGE_ENTRIES];
 
 // Dirección base alta para el kernel (por ejemplo, 0xFFFF_8000_0000_0000)
+#[cfg(feature = "own-mmu")]
 const KERNEL_VIRT_BASE: usize = 0xFFFF_8000_0000_0000;
 
 /// Inicializa la MMU con mapeo identidad temporal y mapeo alto para el kernel
+#[cfg(feature = "own-mmu")]
 pub fn mmu_init() {
     unsafe {
         // No mapear la página cero (0x0) para atrapar accesos nulos
@@ -205,9 +284,19 @@ pub fn mmu_init() {
     }
 }
 
-/// Mapea una región física a virtual (soporta 4KiB y 2MiB, RW, Present)
+#[cfg(not(feature = "own-mmu"))]
+pub fn mmu_init() {
+    // When booted by Limine we rely on the bootloader's paging/HHDM.
+}
+
+/// Mapea una región física a virtual.
+#[cfg(feature = "own-mmu")]
 #[no_mangle]
 pub extern "Rust" fn map_phys_to_virt(phys: usize, size: usize) -> *mut u8 {
+    if limine::is_limine_boot() {
+        let _ = size;
+        return limine::phys_to_virt(phys) as *mut u8;
+    }
     unsafe {
         let mut offset = 0;
         while offset < size {
@@ -233,7 +322,7 @@ pub extern "Rust" fn map_phys_to_virt(phys: usize, size: usize) -> *mut u8 {
                 let pt_base = &mut PD[pdpt_idx * PAGE_ENTRIES + pd_idx] as *mut _ as *mut PageTable;
                 let pt = &mut (*pt_base).0;
                 pt[pt_idx] = (phys as u64 + offset as u64) | 0b11;
-                offset += 4096;
+                offset += PAGE_SIZE;
             }
         }
         // Invalida TLB para la región
@@ -242,7 +331,15 @@ pub extern "Rust" fn map_phys_to_virt(phys: usize, size: usize) -> *mut u8 {
     }
 }
 
+#[cfg(not(feature = "own-mmu"))]
+#[no_mangle]
+pub extern "Rust" fn map_phys_to_virt(phys: usize, _size: usize) -> *mut u8 {
+    // Under Limine, HHDM gives us a stable phys->virt translation.
+    limine::phys_to_virt(phys) as *mut u8
+}
+
 /// Desmapea una región de memoria (actualiza tablas y hace invlpg)
+#[cfg(feature = "own-mmu")]
 pub fn unmap_phys_region(virt: usize, size: usize) {
     unsafe {
         let mut offset = 0;
@@ -269,7 +366,11 @@ pub fn unmap_phys_region(virt: usize, size: usize) {
     }
 }
 
+#[cfg(not(feature = "own-mmu"))]
+pub fn unmap_phys_region(_virt: usize, _size: usize) {}
+
 /// Mapea una región MMIO (ej. BAR0) en un rango virtual dedicado, RW y NX
+#[cfg(feature = "own-mmu")]
 pub fn map_mmio_region(phys: usize, size: usize) -> *mut u8 {
     // Elegimos un rango alto para MMIO, por ejemplo, 0xFFFF_C000_0000_0000+
     const MMIO_VIRT_BASE: usize = 0xFFFF_C000_0000_0000;
@@ -300,7 +401,13 @@ pub fn map_mmio_region(phys: usize, size: usize) -> *mut u8 {
     }
 }
 
+#[cfg(not(feature = "own-mmu"))]
+pub fn map_mmio_region(phys: usize, _size: usize) -> *mut u8 {
+    limine::phys_to_virt(phys) as *mut u8
+}
+
 /// Marca las páginas de código RX, datos RW, stack RW, heap RW, todo NX excepto código
+#[cfg(feature = "own-mmu")]
 pub fn mmu_protect_sections(text_start: usize, text_end: usize, data_start: usize, data_end: usize, bss_start: usize, bss_end: usize, stack_start: usize, stack_end: usize) {
     unsafe {
         // Código: RX (Present, Read, Execute)
@@ -328,7 +435,12 @@ pub fn mmu_protect_sections(text_start: usize, text_end: usize, data_start: usiz
     }
 }
 
+#[cfg(not(feature = "own-mmu"))]
+pub fn mmu_protect_sections(_text_start: usize, _text_end: usize, _data_start: usize, _data_end: usize, _bss_start: usize, _bss_end: usize, _stack_start: usize, _stack_end: usize) {
+}
+
 /// Inserta una guard page (no mapeada) al final de cada stack
+#[cfg(feature = "own-mmu")]
 pub fn mmu_insert_guard_page(stack_end: usize) {
     unsafe {
         let pml4_idx = (stack_end >> 39) & 0x1FF;
@@ -343,6 +455,9 @@ pub fn mmu_insert_guard_page(stack_end: usize) {
         core::arch::asm!("invlpg [{}]", in(reg) stack_end, options(nostack, preserves_flags));
     }
 }
+
+#[cfg(not(feature = "own-mmu"))]
+pub fn mmu_insert_guard_page(_stack_end: usize) {}
 
 // Tarea kernel cooperativa
 pub struct Task {
@@ -403,6 +518,13 @@ pub fn run_scheduler() -> ! {
             // Después de cada ronda, el logging task hace flush de logs
             // (ya está incluido como task, pero aquí podríamos agregar timers, IPC, etc.)
         }
+		// Avoid a 100% busy loop while we still lack timers/interrupt-driven scheduling.
+        #[cfg(feature = "idle-hlt")]
+        unsafe {
+            core::arch::asm!("hlt", options(nomem, nostack, preserves_flags));
+        }
+        #[cfg(not(feature = "idle-hlt"))]
+        core::hint::spin_loop();
     }
 }
 
