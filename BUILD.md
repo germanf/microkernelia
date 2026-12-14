@@ -36,6 +36,11 @@ Se provee un `Makefile.toml` compatible con [cargo-make](https://sagiegurari.git
 - `cargo make qemu` — Lanza QEMU con el kernel
 - `cargo make firecracker` — Lanza Firecracker con la imagen
 
+## Arranque bare-metal
+
+- [Guía en español](./docs/es/ARRANQUE_BARE_METAL.md)
+- [English guide](./docs/en/BARE_METAL_BOOT.md)
+
 ## Notas
 - El kernel y los crates principales usan `no_std`.
 - El CLI y xtask pueden usar `std`.
