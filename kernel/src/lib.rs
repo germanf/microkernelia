@@ -14,6 +14,7 @@ extern crate logging;
 
 mod tests;
 mod limine;
+mod exceptions;
 
 mod early_debug {
     use x86_64::instructions::port::Port;
@@ -91,6 +92,7 @@ static ALLOCATOR: LockedHeap = LockedHeap::empty();
 
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
+    exceptions::init();
 	// Earliest-possible breadcrumbs (no allocator, no logger).
 	early_debug::e9_byte(b'K');
 	early_debug::com1_str("K");
@@ -153,15 +155,19 @@ pub extern "C" fn _start() -> ! {
 }
 
 #[panic_handler]
-fn panic(_info: &PanicInfo) -> ! {
-    // Make panics visible even if higher-level logging is broken.
+fn panic(info: &PanicInfo) -> ! {
     early_debug::e9_byte(b'P');
     early_debug::com1_str("PANIC");
-    // If serial_println! works, this gives more context.
-    serial_println!("[PANIC] Kernel panic!");
-    loop {
-        unsafe { core::arch::asm!("hlt", options(nomem, nostack, preserves_flags)); }
+    serial::_print(format_args!("\n[PANIC] {}\n", info.message()));
+    if let Some(location) = info.location() {
+        serial::_print(format_args!(
+            "[PANIC] at {}:{}:{}\n",
+            location.file(),
+            location.line(),
+            location.column()
+        ));
     }
+    exceptions::halt_forever()
 }
 
 // Serial logging (mínimo, sin dependencias externas)
