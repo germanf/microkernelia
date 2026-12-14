@@ -1,6 +1,7 @@
 #![no_std]
-#![no_main]
+#![cfg_attr(not(test), no_main)]
 
+#[cfg(not(test))]
 use core::panic::PanicInfo;
 extern crate alloc;
 use linked_list_allocator::LockedHeap;
@@ -14,6 +15,7 @@ extern crate logging;
 
 mod tests;
 mod limine;
+pub mod keyboard;
 
 mod early_debug {
     use x86_64::instructions::port::Port;
@@ -86,10 +88,12 @@ macro_rules! serial_println {
 const HEAP_SIZE: usize = 1024 * 1024;
 static mut HEAP_SPACE: [u8; HEAP_SIZE] = [0; HEAP_SIZE];
 
+#[cfg(not(test))]
 #[global_allocator]
 static ALLOCATOR: LockedHeap = LockedHeap::empty();
 
 #[no_mangle]
+#[cfg(not(test))]
 pub extern "C" fn _start() -> ! {
 	// Earliest-possible breadcrumbs (no allocator, no logger).
 	early_debug::e9_byte(b'K');
@@ -131,6 +135,7 @@ pub extern "C" fn _start() -> ! {
             init_stack_canary(&__stack_start as *const _ as *mut u64);
         }
     }
+    #[cfg(not(test))]
     unsafe {
         // Inicializa el heap global (requerido por alloc_aligned)
         ALLOCATOR.lock().init(HEAP_SPACE.as_mut_ptr(), HEAP_SIZE);
@@ -152,6 +157,7 @@ pub extern "C" fn _start() -> ! {
     run_scheduler();
 }
 
+#[cfg(not(test))]
 #[panic_handler]
 fn panic(_info: &PanicInfo) -> ! {
     // Make panics visible even if higher-level logging is broken.
