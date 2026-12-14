@@ -27,6 +27,8 @@ Unikernel Rust no_std orientado a AI y servidores MCP sobre virtio-vsock.
 
 - [Arquitectura y detalles técnicos](./ARCHITECTURE.md)
 - [Guía de build y requisitos](./BUILD.md)
+- [Guía de arranque bare-metal](./docs/es/ARRANQUE_BARE_METAL.md)
+- [Bare-metal boot guide (English)](./docs/en/BARE_METAL_BOOT.md)
 
 ## Build rápido
 
