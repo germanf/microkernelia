@@ -135,10 +135,14 @@ fn panic(_info: &core::panic::PanicInfo) -> ! {
 
 pub mod pci {
     use crate::alloc_frame;
-    use core::ptr::{read_volatile, write_volatile};
+    use core::arch::asm;
 
-    const PCI_CONFIG_ADDRESS: u32 = 0xCF8;
-    const PCI_CONFIG_DATA: u32 = 0xCFC;
+    const PCI_CONFIG_ADDRESS: u16 = 0xCF8;
+    const PCI_CONFIG_DATA: u16 = 0xCFC;
+    const PCI_VENDOR_INVALID: u16 = 0xFFFF;
+    const PCI_VIRTIO_VENDOR: u16 = 0x1AF4;
+    const PCI_BUS_COUNT: u16 = 256;
+    const PCI_SLOTS_PER_BUS: u16 = 32;
 
     #[derive(Debug, Clone, Copy)]
     pub struct VirtioDevice {
@@ -149,62 +153,224 @@ pub mod pci {
         pub bar0: u32,
     }
 
-    pub fn read_config(bus: u8, slot: u8, func: u8, offset: u8) -> u32 {
-        let address = (1 << 31)
-            | ((bus as u32) << 16)
-            | ((slot as u32) << 11)
-            | ((func as u32) << 8)
-            | ((offset as u32) & 0xFC);
-        unsafe {
-            write_volatile(PCI_CONFIG_ADDRESS as *mut u32, address);
-            read_volatile(PCI_CONFIG_DATA as *const u32)
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct PciDevice {
+        pub bus: u8,
+        pub slot: u8,
+        pub function: u8,
+        pub vendor_id: u16,
+        pub device_id: u16,
+        pub class_code: u8,
+        pub subclass: u8,
+        pub programming_interface: u8,
+        pub revision_id: u8,
+        pub header_type: u8,
+        pub bars: [u32; 6],
+    }
+
+    pub struct Devices {
+        slot_index: u16,
+        next_function: u8,
+        function_count: u8,
+    }
+
+    impl Devices {
+        const fn new() -> Self {
+            Self {
+                slot_index: 0,
+                next_function: 0,
+                function_count: 0,
+            }
+        }
+
+        fn advance_slot(&mut self) {
+            self.slot_index += 1;
+            self.next_function = 0;
+            self.function_count = 0;
         }
     }
 
-    pub fn find_virtio_devices() {
-        let mut logs: [Option<(u8, u8, u16)>; 32] = [None; 32];
-        let mut idx = 0;
-        for bus in 0..1 {
-            for slot in 0..32 {
-                let vendor = read_config(bus, slot, 0, 0) & 0xFFFF;
-                if vendor == 0x1AF4 {
-                    let device = ((read_config(bus, slot, 0, 2) >> 16) & 0xFFFF) as u16;
-                    logs[idx] = Some((bus, slot, device));
-                    idx += 1;
+    impl Iterator for Devices {
+        type Item = PciDevice;
+
+        fn next(&mut self) -> Option<Self::Item> {
+            while self.slot_index < PCI_BUS_COUNT * PCI_SLOTS_PER_BUS {
+                let bus = (self.slot_index / PCI_SLOTS_PER_BUS) as u8;
+                let slot = (self.slot_index % PCI_SLOTS_PER_BUS) as u8;
+
+                if self.next_function == 0 {
+                    if let Some(device) = read_device(bus, slot, 0) {
+                        self.function_count = function_count(device.header_type);
+                        self.next_function = 1;
+                        return Some(device);
+                    }
+                    self.advance_slot();
+                    continue;
                 }
+
+                if self.next_function < self.function_count {
+                    let function = self.next_function;
+                    self.next_function += 1;
+                    if let Some(device) = read_device(bus, slot, function) {
+                        return Some(device);
+                    }
+                    continue;
+                }
+
+                self.advance_slot();
             }
+
+            None
         }
+    }
+
+    /// Returns an iterator over all present PCI functions on buses 0 through 255.
+    ///
+    /// Uses PCI Configuration Mechanism #1 (ports 0xCF8/0xCFC), which exposes
+    /// the conventional 256-byte configuration header.
+    pub fn devices() -> Devices {
+        Devices::new()
+    }
+
+    pub fn read_config(bus: u8, slot: u8, func: u8, offset: u8) -> u32 {
+        let address = config_address(bus, slot, func, offset);
+        unsafe {
+            asm!(
+                "out dx, eax",
+                in("dx") PCI_CONFIG_ADDRESS,
+                in("eax") address,
+                options(nomem, nostack, preserves_flags)
+            );
+            let value: u32;
+            asm!(
+                "in eax, dx",
+                in("dx") PCI_CONFIG_DATA,
+                out("eax") value,
+                options(nomem, nostack, preserves_flags)
+            );
+            value
+        }
+    }
+
+    pub fn write_config(bus: u8, slot: u8, func: u8, offset: u8, value: u32) {
+        let address = config_address(bus, slot, func, offset);
+        unsafe {
+            asm!(
+                "out dx, eax",
+                in("dx") PCI_CONFIG_ADDRESS,
+                in("eax") address,
+                options(nomem, nostack, preserves_flags)
+            );
+            asm!(
+                "out dx, eax",
+                in("dx") PCI_CONFIG_DATA,
+                in("eax") value,
+                options(nomem, nostack, preserves_flags)
+            );
+        }
+    }
+
+    fn config_address(bus: u8, slot: u8, func: u8, offset: u8) -> u32 {
+        (1 << 31)
+            | ((bus as u32) << 16)
+            | ((slot as u32) << 11)
+            | ((func as u32) << 8)
+            | ((offset as u32) & 0xFC)
+    }
+
+    fn function_count(header_type: u8) -> u8 {
+        if header_type & 0x80 != 0 {
+            8
+        } else {
+            1
+        }
+    }
+
+    fn decode_device(
+        bus: u8,
+        slot: u8,
+        function: u8,
+        identity: u32,
+        class_revision: u32,
+        header_type: u8,
+        bars: [u32; 6],
+    ) -> Option<PciDevice> {
+        let vendor_id = identity as u16;
+        if vendor_id == 0 || vendor_id == PCI_VENDOR_INVALID {
+            return None;
+        }
+
+        Some(PciDevice {
+            bus,
+            slot,
+            function,
+            vendor_id,
+            device_id: (identity >> 16) as u16,
+            class_code: (class_revision >> 24) as u8,
+            subclass: (class_revision >> 16) as u8,
+            programming_interface: (class_revision >> 8) as u8,
+            revision_id: class_revision as u8,
+            header_type,
+            bars,
+        })
+    }
+
+    fn read_device(bus: u8, slot: u8, function: u8) -> Option<PciDevice> {
+        let identity = read_config(bus, slot, function, 0);
+        let vendor_id = identity as u16;
+        if vendor_id == 0 || vendor_id == PCI_VENDOR_INVALID {
+            return None;
+        }
+
+        let header = read_config(bus, slot, function, 0x0C);
+        let class_revision = read_config(bus, slot, function, 0x08);
+        let header_type = (header >> 16) as u8;
+        let mut bars = [0; 6];
+        for (index, bar) in bars.iter_mut().enumerate() {
+            *bar = read_config(bus, slot, function, 0x10 + index as u8 * 4);
+        }
+
+        decode_device(
+            bus,
+            slot,
+            function,
+            identity,
+            class_revision,
+            header_type,
+            bars,
+        )
     }
 
     pub fn find_virtio_devices_full() -> [Option<VirtioDevice>; 8] {
         let mut found: [Option<VirtioDevice>; 8] = [None; 8];
         let mut idx = 0;
 
-        for bus in 0..1 {
-            for slot in 0..32 {
-                let vendor = read_config(bus, slot, 0, 0) & 0xFFFF;
-                if vendor == 0x1AF4 {
-                    let device = ((read_config(bus, slot, 0, 2) >> 16) & 0xFFFF) as u16;
-                    let bar0 = read_config(bus, slot, 0, 0x10);
-                    if idx < found.len() {
-                        found[idx] = Some(VirtioDevice {
-                            bus, slot, func: 0, device_id: device, bar0
-                        });
-                        idx += 1;
-                    }
-                }
+        for device in devices() {
+            if device.vendor_id == PCI_VIRTIO_VENDOR && idx < found.len() {
+                found[idx] = Some(VirtioDevice {
+                    bus: device.bus,
+                    slot: device.slot,
+                    func: device.function,
+                    device_id: device.device_id,
+                    bar0: device.bars[0],
+                });
+                idx += 1;
             }
         }
         found
     }
 
     pub fn enable_bus_master(bus: u8, slot: u8) {
-        let mut cmd = read_config(bus, slot, 0, 4);
-        cmd |= 0x4; // Bus Master Enable
-        unsafe {
-            write_volatile(PCI_CONFIG_ADDRESS as *mut u32, (1 << 31) | ((bus as u32) << 16) | ((slot as u32) << 11) | 4);
-            write_volatile(PCI_CONFIG_DATA as *mut u32, cmd);
-        }
+        enable_function_bus_master(bus, slot, 0);
+    }
+
+    pub fn enable_function_bus_master(bus: u8, slot: u8, function: u8) {
+        let command = bus_master_command(read_config(bus, slot, function, 4));
+        write_config(bus, slot, function, 4, command);
+    }
+
+    fn bus_master_command(command_status: u32) -> u32 {
+        ((command_status as u16) | 0x4) as u32
     }
 
     pub fn map_bar0_phys_to_virt(bar0_phys: u32, size: usize) -> *mut u8 {
@@ -217,6 +383,56 @@ pub mod pci {
         }
         extern "Rust" { fn map_phys_to_virt(phys: usize, size: usize) -> *mut u8; }
         unsafe { map_phys_to_virt(bar0_phys as usize, size) }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::{bus_master_command, config_address, decode_device, function_count};
+
+        #[test]
+        fn builds_configuration_address_for_bus_slot_function_and_register() {
+            assert_eq!(config_address(2, 3, 4, 0x14), 0x8002_1C14);
+        }
+
+        #[test]
+        fn identifies_single_and_multifunction_devices() {
+            assert_eq!(function_count(0x00), 1);
+            assert_eq!(function_count(0x80), 8);
+        }
+
+        #[test]
+        fn enables_bus_master_without_writing_status_bits() {
+            assert_eq!(bus_master_command(0xA5A5_0002), 0x0000_0006);
+        }
+
+        #[test]
+        fn decodes_device_identity_class_and_bars() {
+            let device = decode_device(
+                2,
+                3,
+                4,
+                0x5678_1234,
+                0x0106_0102,
+                0x80,
+                [1, 2, 3, 4, 5, 6],
+            )
+            .unwrap();
+
+            assert_eq!(device.vendor_id, 0x1234);
+            assert_eq!(device.device_id, 0x5678);
+            assert_eq!(device.class_code, 0x01);
+            assert_eq!(device.subclass, 0x06);
+            assert_eq!(device.programming_interface, 0x01);
+            assert_eq!(device.revision_id, 0x02);
+            assert_eq!(device.header_type, 0x80);
+            assert_eq!(device.bars, [1, 2, 3, 4, 5, 6]);
+        }
+
+        #[test]
+        fn rejects_absent_pci_functions() {
+            assert!(decode_device(0, 0, 0, 0x1234_FFFF, 0, 0, [0; 6]).is_none());
+            assert!(decode_device(0, 0, 0, 0x1234_0000, 0, 0, [0; 6]).is_none());
+        }
     }
 }
 
@@ -272,7 +488,7 @@ pub mod vsock {
         for dev in devs.iter().flatten() {
             let is_vsock = dev.device_id == 0x1040 || dev.device_id == 0x105A;
             if is_vsock {
-                super::pci::enable_bus_master(dev.bus, dev.slot);
+                super::pci::enable_function_bus_master(dev.bus, dev.slot, dev.func);
                 let bar0_virt = map_bar0_phys_to_virt(dev.bar0 & 0xFFFF_FFF0, 0x1000);
                 let tx = super::virtqueue::setup_virtqueue(dev, 0, 256);
                 let rx = super::virtqueue::setup_virtqueue(dev, 1, 256);
@@ -393,7 +609,7 @@ pub mod fs {
         let devs = super::pci::find_virtio_devices_full();
         for dev in devs.iter().flatten() {
             if dev.device_id == 0x1049 {
-                super::pci::enable_bus_master(dev.bus, dev.slot);
+                super::pci::enable_function_bus_master(dev.bus, dev.slot, dev.func);
                 let _vq = setup_virtqueue(dev, 0, 256);
                 _found_fs = true;
                 _log_needed = true;
